@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Punto de Venta Solana</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #f3f2fa; color: #1d1b2e; }
+  header { background: linear-gradient(90deg, #5b2bd9, #0b8f6a); color: #fff; padding: 16px; }
+  header h1 { margin: 0; font-size: 1.3rem; }
+  main { display: grid; gap: 16px; padding: 16px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+  section { background: #fff; border-radius: 12px; padding: 16px; box-shadow: 0 2px 8px #0001; }
+  h2 { margin-top: 0; font-size: 1.1rem; }
+  input, button { font: inherit; padding: 9px; border-radius: 8px; border: 1px solid #ccc; }
+  input { width: 100%; margin: 4px 0 8px; }
+  button { background: #5b2bd9; color: #fff; border: 0; cursor: pointer; }
+  button.sec { background: #e8e5f5; color: #1d1b2e; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .fila { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid #eee; }
+  .fila span { flex: 1; overflow-wrap: anywhere; }
+  .total { font-size: 1.3rem; font-weight: bold; margin: 12px 0; }
+  .botones { display: flex; flex-wrap: wrap; gap: 8px; }
+  #qr { display: flex; justify-content: center; margin: 12px 0; }
+  #estado { font-weight: bold; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Punto de Venta con Solana</h1>
+  <small>Red de pruebas (devnet): no usa dinero real</small>
+</header>
+
+<main>
+  <section>
+    <h2>Configuración</h2>
+    <label>Wallet del negocio (dirección pública)
+      <input id="comercio" placeholder="Pega la dirección que recibirá los pagos">
+    </label>
+    <label>Tipo de cambio: pesos por 1 SOL (valor de ejemplo, ajústalo)
+      <input id="cambio" type="number" min="0.01" step="0.01" value="2500">
+    </label>
+    <h2>Agregar producto</h2>
+    <form id="nuevo">
+      <input id="nombre" placeholder="Nombre" required>
+      <input id="precio" type="number" min="0.01" step="0.01" placeholder="Precio en MXN" required>
+      <button>Agregar</button>
+    </form>
+  </section>
+
+  <section>
+    <h2>Productos</h2>
+    <div id="productos"></div>
+  </section>
+
+  <section>
+    <h2>Carrito</h2>
+    <div id="carrito"></div>
+    <div class="total" id="total"></div>
+    <div class="botones">
+      <button id="cobrar">Cobrar con QR</button>
+      <button id="phantom" disabled>Pagar con Phantom</button>
+      <button id="cancelar" class="sec">Vaciar / cancelar</button>
+    </div>
+    <div id="qr"></div>
+    <p id="estado" aria-live="polite"></p>
+  </section>
+
+  <section>
+    <h2>Historial de ventas</h2>
+    <div id="historial"></div>
+  </section>
+</main>
+
+<script src="https://unpkg.com/@solana/web3.js@1.98.0/lib/index.iife.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const LAMPORTS = 1_000_000_000; // 1 SOL
+const PROGRAM_ID = ""; // Pega aquí el ID de tu programa (declare_id)
+
+// Instrucción "pagar" del programa programa/lib.rs
+function instruccionPagar(cliente, venta) {
+  const datos = new Uint8Array(24);
+  datos.set([197, 66, 119, 80, 250, 82, 243, 177]); // identificador de Anchor para "pagar"
+  const vista = new DataView(datos.buffer);
+  vista.setBigUint64(8, BigInt(venta.lamports), true);
+  vista.setBigUint64(16, BigInt(Math.round(venta.mxn * 100)), true);
+  return new solanaWeb3.TransactionInstruction({
+    programId: new solanaWeb3.PublicKey(PROGRAM_ID),
+    keys: [
+      { pubkey: cliente, isSigner: true, isWritable: true },
+      { pubkey: venta.destino, isSigner: false, isWritable: true },
+      { pubkey: solanaWeb3.SystemProgram.programId, isSigner: false, isWritable: false }
+    ],
+    data: datos
+  });
+}
+
+function leer(clave, defecto) {
+  try { return JSON.parse(localStorage.getItem(clave)) ?? defecto; } catch { return defecto; }
+}
+function guardar(clave, valor) {
+  try { localStorage.setItem(clave, JSON.stringify(valor)); } catch {}
+}
+
+let productos = leer("productos", [
+  { nombre: "Café", precio: 25 },
+  { nombre: "Torta", precio: 45 },
+  { nombre: "Refresco", precio: 20 }
+]);
+let ventas = leer("ventas", []);
+let carrito = [];     // { nombre, precio, cantidad }
+let cobro = null;     // cobro pendiente
+let conexion = null;
+
+$("comercio").value = leer("comercio", "");
+$("cambio").value = leer("cambio", 2500);
+$("comercio").onchange = e => guardar("comercio", e.target.value.trim());
+$("cambio").onchange = e => { guardar("cambio", Number(e.target.value)); pintar(); };
+
+const totalMXN = () => carrito.reduce((s, p) => s + p.precio * p.cantidad, 0);
+const totalLamports = () => {
+  const cambio = Number($("cambio").value);
+  return cambio > 0 ? Math.round(totalMXN() / cambio * LAMPORTS) : 0;
+};
+const aSOL = l => (l / LAMPORTS).toFixed(9).replace(/\.?0+$/, "");
+
+function fila(texto, ...botones) {
+  const div = document.createElement("div");
+  div.className = "fila";
+  const span = document.createElement("span");
+  span.textContent = texto;
+  div.append(span);
+  for (const [etiqueta, accion] of botones) {
+    const b = document.createElement("button");
+    b.className = "sec";
+    b.textContent = etiqueta;
+    b.disabled = cobro !== null; // no modificar durante un cobro
+    b.onclick = accion;
+    div.append(b);
+  }
+  return div;
+}
+
+function pintar() {
+  $("productos").replaceChildren(...productos.map((p, i) =>
+    fila(`${p.nombre} — $${p.precio.toFixed(2)} MXN`,
+      ["Añadir", () => anadir(p)],
+      ["Borrar", () => { productos.splice(i, 1); guardar("productos", productos); pintar(); }])));
+
+  $("carrito").replaceChildren(...carrito.map((p, i) =>
+    fila(`${p.cantidad} × ${p.nombre} = $${(p.cantidad * p.precio).toFixed(2)} MXN`,
+      ["−", () => { if (--p.cantidad === 0) carrito.splice(i, 1); pintar(); }],
+      ["+", () => { p.cantidad++; pintar(); }])));
+
+  $("total").textContent = `Total: $${totalMXN().toFixed(2)} MXN`;
+  $("cobrar").disabled = cobro !== null || totalLamports() <= 0;
+  $("phantom").disabled = cobro === null;
+  $("comercio").disabled = $("cambio").disabled = cobro !== null;
+
+  $("historial").replaceChildren(...ventas.slice().reverse().map(v => {
+    const div = fila(`${v.fecha} · $${v.mxn.toFixed(2)} MXN `);
+    const a = document.createElement("a");
+    a.href = `https://explorer.solana.com/tx/${v.firma}?cluster=devnet`;
+    a.target = "_blank";
+    a.textContent = "Ver";
+    div.append(a);
+    return div;
+  }));
+}
+
+function anadir(p) {
+  const existente = carrito.find(c => c.nombre === p.nombre && c.precio === p.precio);
+  if (existente) existente.cantidad++;
+  else carrito.push({ ...p, cantidad: 1 });
+  pintar();
+}
+
+$("nuevo").onsubmit = e => {
+  e.preventDefault();
+  const nombre = $("nombre").value.trim();
+  const precio = Number($("precio").value);
+  if (!nombre || !(precio > 0)) return;
+  productos.push({ nombre, precio });
+  guardar("productos", productos);
+  e.target.reset();
+  pintar();
+};
+
+// 1. Genera el cobro y el QR de Solana Pay
+$("cobrar").onclick = () => {
+  if (!window.solanaWeb3 || !window.QRCode) {
+    $("estado").textContent = "No cargaron las librerías. Revisa tu internet.";
+    return;
+  }
+  let destino;
+  try {
+    destino = new solanaWeb3.PublicKey($("comercio").value.trim());
+  } catch {
+    $("estado").textContent = "Escribe una dirección de wallet válida.";
+    return;
+  }
+  conexion ??= new solanaWeb3.Connection(solanaWeb3.clusterApiUrl("devnet"), "confirmed");
+
+  // La referencia es una llave única que identifica esta venta
+  const referencia = solanaWeb3.Keypair.generate().publicKey;
+  cobro = { destino, referencia, lamports: totalLamports(), mxn: totalMXN() };
+
+  const url = `solana:${destino.toBase58()}?amount=${aSOL(cobro.lamports)}` +
+    `&reference=${referencia.toBase58()}` +
+    `&label=${encodeURIComponent("Mi Tienda")}&message=${encodeURIComponent("Compra")}`;
+  $("qr").replaceChildren();
+  new QRCode($("qr"), { text: url, width: 220, height: 220 });
+  $("estado").textContent = "Esperando el pago...";
+  pintar();
+  verificar(cobro);
+};
+
+// 2. Alternativa: pagar desde la extensión Phantom
+$("phantom").onclick = async () => {
+  const actual = cobro;
+  const wallet = window.phantom?.solana;
+  if (!wallet) {
+    $("estado").textContent = "No se detectó Phantom en este navegador.";
+    return;
+  }
+  try {
+    $("phantom").disabled = true;
+    const { publicKey } = await wallet.connect();
+    // Con PROGRAM_ID se usa tu programa; sin él, una transferencia directa
+    const instruccion = PROGRAM_ID
+      ? instruccionPagar(publicKey, actual)
+      : solanaWeb3.SystemProgram.transfer({
+          fromPubkey: publicKey, toPubkey: actual.destino, lamports: actual.lamports
+        });
+    instruccion.keys.push({ pubkey: actual.referencia, isSigner: false, isWritable: false });
+    const tx = new solanaWeb3.Transaction().add(instruccion);
+    tx.feePayer = publicKey;
+    tx.recentBlockhash = (await conexion.getLatestBlockhash()).blockhash;
+    if (cobro !== actual) return; // se canceló mientras tanto
+    await wallet.signAndSendTransaction(tx);
+    if (cobro === actual) $("estado").textContent = "Pago enviado, confirmando...";
+  } catch (err) {
+    if (cobro === actual) {
+      $("estado").textContent = "No se pudo pagar: " + err.message;
+      $("phantom").disabled = false;
+    }
+  }
+};
+
+// 3. Busca en la blockchain la transacción y comprueba el monto
+async function verificar(actual) {
+  if (cobro !== actual) return;
+  try {
+    const firmas = await conexion.getSignaturesForAddress(actual.referencia, {}, "confirmed");
+    for (const { signature, err } of firmas) {
+      if (err) continue;
+      const tx = await conexion.getParsedTransaction(signature,
+        { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
+      if (!tx || tx.meta.err) continue;
+      const i = tx.transaction.message.accountKeys.findIndex(
+        k => k.pubkey.toBase58() === actual.destino.toBase58());
+      if (i >= 0 && tx.meta.postBalances[i] - tx.meta.preBalances[i] >= actual.lamports) {
+        if (cobro !== actual) return;
+        ventas.push({ fecha: new Date().toLocaleString("es-MX"), mxn: actual.mxn,
+                      sol: aSOL(actual.lamports), firma: signature });
+        guardar("ventas", ventas);
+        cobro = null;
+        carrito = [];
+        $("qr").replaceChildren();
+        $("estado").textContent = "✅ Pago confirmado. ¡Venta registrada!";
+        pintar();
+        return;
+      }
+    }
+  } catch (e) {
+    console.warn("Reintentando verificación:", e.message);
+  }
+  setTimeout(() => verificar(actual), 4000);
+}
+
+$("cancelar").onclick = () => {
+  if (cobro && !confirm("¿Cancelar el cobro? Si ya se pagó, no quedará registrado.")) return;
+  cobro = null;
+  carrito = [];
+  $("qr").replaceChildren();
+  $("estado").textContent = "";
+  pintar();
+};
+
+pintar();
+</script>
+</body>
+</html>
